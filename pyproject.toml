@@ -1,0 +1,33 @@
+[project]
+name = "reemote-testing"
+version = "0.1.0"
+description = "Generate Python unit tests from JSON and YAML files for reemote"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "freezegun>=1.5.5,<2.0.0",
+    "pyyaml>=6.0.3,<7.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=1.4.0",
+    "ruff>=0.17.2",
+    "reemote",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_classes = "Test* !TestGenerator"
+
+[build-system]
+requires = ["uv_build>=0.9.22,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "reemote_testing"
+module-root = ""
+
+[tool.uv.sources]
+reemote = { git = "https://github.com/kimjarvis/reemote.git" }
