@@ -157,3 +157,51 @@ def test_fact_cache_missing_arg_key_raises():
     )
     with pytest.raises(KeyError):
         _get(cache, ArgFact, "web")
+
+
+def test_fact_cache_composite_key_precedes_bare_fact_entry():
+    host = util.FixtureHost()
+    for composite_key in (
+        "_fixtures.ArgFact name=web",
+        ("_fixtures.ArgFact", "name=web"),
+    ):
+        cache = util.FixtureFactCache(
+            host,
+            facts={
+                composite_key: {"status": "exact"},
+                "_fixtures.ArgFact": {"name=web": {"status": "nested"}},
+            },
+        )
+        assert _get(cache, ArgFact, "web") == {"status": "exact"}
+
+
+def test_fact_cache_arg_call_falls_back_to_bare_value_dict_or_dict():
+    host = util.FixtureHost()
+    cache = util.FixtureFactCache(
+        host,
+        facts={
+            "_fixtures.ArgFact": {"status": "running"},
+            "_fixtures.DefaultArgFact": {"empty": {}},
+        },
+    )
+    assert _get(cache, ArgFact, "web") == {"status": "running"}
+    assert _get(cache, DefaultArgFact, path="/var", limit=5) == {"empty": {}}
+
+
+def test_fact_cache_empty_dict_returns_empty_dict_value():
+    host = util.FixtureHost()
+    cache = util.FixtureFactCache(
+        host,
+        facts={"_fixtures.ArgFact": {}},
+    )
+    assert _get(cache, ArgFact, "web") == {}
+
+
+def test_fact_cache_defaults_key_consistent_with_and_without_explicit_args():
+    host = util.FixtureHost()
+    cache = util.FixtureFactCache(
+        host,
+        facts={"_fixtures.DefaultArgFact": {"limit=None, path=/tmp": "default"}},
+    )
+    assert _get(cache, DefaultArgFact) == "default"
+    assert _get(cache, DefaultArgFact, path="/tmp") == "default"

@@ -87,7 +87,6 @@ def make_operation_tests(
             su = False
             doas = False
             env = None
-            dropped = 0
 
             raw_kwargs = util.parse_value(test_data.get("kwargs", {}))
             op_kwargs: dict[str, Any] = {}
@@ -105,7 +104,6 @@ def make_operation_tests(
                     env = value
                     continue
                 if key in allowed_dropped:
-                    dropped += 1
                     continue
                 op_kwargs[key] = value
 
@@ -164,7 +162,7 @@ def make_operation_tests(
                 output_commands,
                 ctx=ctx,
                 env=env,
-                elevated=elevated,
+                elevated=test_data.get("elevated", elevated),
             )
             util.assert_commands(commands, test_data["commands"])
 

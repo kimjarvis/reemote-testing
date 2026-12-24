@@ -248,8 +248,6 @@ def _fact_namespace(fact_cls) -> str:
 def fact_kwargs_str(fact_cls, args=(), kwargs=None) -> str:
     """Canonical 'k=v, ...' argument string for a fact fixture lookup."""
     kwargs = kwargs or {}
-    if not args and not kwargs:
-        return ""
     sig = signature(fact_cls.process)
     params = list(sig.parameters.values())
     if params and params[0].name == "host":
@@ -346,6 +344,26 @@ class FixtureHost(Host):
         )
 
 
+def _is_arg_keyed_mapping(fact_cls, value) -> bool:
+    """True when a fixture dict maps 'param=value' keys to per-argument results."""
+    if not isinstance(value, dict) or not value:
+        return False
+    params = list(signature(fact_cls.process).parameters.values())
+    if params and params[0].name == "host":
+        params = params[1:]
+    names = {
+        p.name
+        for p in params
+        if p.kind not in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD)
+    }
+    return all(
+        isinstance(key, str)
+        and "=" in key
+        and key.split("=", 1)[0] in names
+        for key in value
+    )
+
+
 class FixtureFactCache(FactCache):
     """FactCache answering from fixture facts, strictly failing on a miss."""
 
@@ -362,36 +380,26 @@ class FixtureFactCache(FactCache):
 
         fact_name = f"{_fact_namespace(fact_cls)}.{fact_cls.__name__}"
         kwargs_str = fact_kwargs_str(fact_cls, args, kwargs)
+        if kwargs_str:
+            for composite_key in (f"{fact_name} {kwargs_str}", (fact_name, kwargs_str)):
+                if composite_key in self.fixture_facts:
+                    value = self.fixture_facts[composite_key]
+                    self._data[key] = value
+                    return value
+
         if fact_name not in self.fixture_facts:
             raise KeyError(f"Missing test fact: {fact_name} {kwargs_str}")
         raw = self.fixture_facts[fact_name]
-        if not args and not kwargs:
-            value = raw
-        else:
-            if not isinstance(raw, dict) or kwargs_str not in raw:
-                raise KeyError(f"Missing test fact: {fact_name} {kwargs_str}")
+        if isinstance(raw, dict) and kwargs_str and kwargs_str in raw:
             value = raw[kwargs_str]
+        elif not args and not kwargs:
+            value = raw
+        elif _is_arg_keyed_mapping(fact_cls, raw):
+            raise KeyError(f"Missing test fact: {fact_name} {kwargs_str}")
+        else:
+            value = raw
         self._data[key] = value
         return value
-
-
-class _AttrDict(dict):
-    """A dict whose items are also reachable as attributes."""
-
-    def __getattr__(self, name):
-        try:
-            return self[name]
-        except KeyError:
-            raise AttributeError(name) from None
-
-
-def _wrap_fact_value(value):
-    """Recursively make dict fact values attribute-accessible."""
-    if isinstance(value, dict):
-        return _AttrDict((key, _wrap_fact_value(val)) for key, val in value.items())
-    if isinstance(value, list):
-        return [_wrap_fact_value(val) for val in value]
-    return value
 
 
 class FakeFile:

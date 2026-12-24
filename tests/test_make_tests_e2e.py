@@ -459,3 +459,47 @@ def test_operation_wait_normalization(tmp_path):
 def test_operation_factory_rejects_non_asyncgen(tmp_path):
     with pytest.raises(TypeError):
         make_operation_tests(BASE, "_fixtures.NOT_AN_OP", tmp_path)
+
+
+def test_operation_fixture_elevated_overrides_factory_default(tmp_path):
+    write_cases(
+        tmp_path,
+        {
+            "from_fixture": {
+                "args": ["host1"],
+                "kwargs": {"_sudo": True, "_env": {"A": "1"}},
+                "elevated": True,
+                "commands": ["sudo env A=1 echo host1"],
+            },
+            "default_unelev": {
+                "args": ["host1"],
+                "kwargs": {"_sudo": True, "_env": {"A": "1"}},
+                "commands": ["echo host1"],
+            },
+        },
+    )
+    result = run(make_operation_tests(BASE, "_fixtures.sample_op", tmp_path))
+    assert result.wasSuccessful(), result.failures or result.errors
+
+
+def test_operation_fixture_elevated_disables_factory_true(tmp_path):
+    write_cases(
+        tmp_path,
+        {
+            "unelev": {
+                "args": ["host1"],
+                "kwargs": {"_sudo": True, "_env": {"A": "1"}},
+                "elevated": False,
+                "commands": ["echo host1"],
+            },
+        },
+    )
+    result = run(
+        make_operation_tests(
+            BASE,
+            "_fixtures.sample_op",
+            tmp_path,
+            elevated=True,
+        )
+    )
+    assert result.wasSuccessful(), result.failures or result.errors
