@@ -132,7 +132,10 @@ def redact(obj: Any, secrets_set: Iterable[str] | None = None) -> Any:
     if isinstance(obj, str):
         return _redact_str(obj)
     if isinstance(obj, Mapping):
-        return {key: redact(value, secret_list) for key, value in obj.items()}
+        return {
+            (redact(key, secret_list) if isinstance(key, str) else key): redact(value, secret_list)
+            for key, value in obj.items()
+        }
     if isinstance(obj, list):
         return [redact(item, secret_list) for item in obj]
     if isinstance(obj, tuple):
@@ -332,6 +335,7 @@ class LiveSession:
         run_id: str | None = None,
         capture_dir: str | Path | None = None,
         capture_enabled: bool = False,
+        harvest_enabled: bool = False,
         now_fn: Callable[[], datetime] | None = None,
         families: Sequence[str] | None = None,
         host_filters: Sequence[str] | None = None,
@@ -362,6 +366,12 @@ class LiveSession:
         self.timeout_default = timeout_default
         self.capture_dir = Path(capture_dir) if capture_dir is not None else None
         self.capture_enabled = bool(capture_enabled)
+        self.harvest_enabled = bool(harvest_enabled)
+        if self.capture_dir is not None:
+            from .capture import guard_capture_root
+            guard_capture_root(self.capture_dir)
+        self.pending_candidates: list[dict[str, Any]] = []
+        self.capture_errors: list[str] = []
         self.now_fn = now_fn or (lambda: datetime.now(UTC))
         self.preflight_timeout = preflight_timeout
         self.preflight_upfront = preflight_upfront
@@ -374,7 +384,11 @@ class LiveSession:
         if not re.fullmatch(r"[A-Za-z0-9-]+", self.run_id or ""):
             raise LiveConfigError(f"run_id must use safe charset [A-Za-z0-9-], got {run_id!r}")
 
-        factory = host_factory or Host.from_inventory
+        if host_factory is not None:
+            factory = host_factory
+        else:
+            from .capture import RecordingHost
+            factory = RecordingHost.from_inventory
         self.hosts: list[Host] = [factory(entry) for entry in validated]
         self.host_map: dict[str, Host] = {host.name: host for host in self.hosts}
         self.selected_hosts: list[Host] = [
@@ -402,6 +416,13 @@ class LiveSession:
     @property
     def run_dir(self) -> str:
         return f"{RUN_DIR_PREFIX}{self.run_id}"
+
+    @property
+    def capture_root(self) -> Path:
+        """Spool directory for verified/rejected candidates and failure bundles."""
+        if self.capture_dir is not None:
+            return self.capture_dir
+        return Path(".cache/live-captures") / self.run_id
 
     def ctx_vars(self, case_name: str = "case") -> dict[str, str]:
         """Return placeholder substitution map for a scenario case."""

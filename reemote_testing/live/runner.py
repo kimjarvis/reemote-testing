@@ -509,6 +509,8 @@ async def _execute_with_lifecycle(
     scenario_id: str,
     case_name: str,
     body: Callable,
+    kind: str,
+    symbol: Any,
 ) -> ScenarioReport:
     """Shared preflight/setup/body/teardown/quarantine orchestration."""
     started_at = session.now_fn().astimezone(UTC).isoformat()
@@ -579,6 +581,8 @@ async def _execute_with_lifecycle(
                 host, f"scenario timeout during {primary_phase} on {host.name}"
             )
     finally:
+        if hasattr(host, "recording_active"):
+            host.recording_active = False
         for step in scenario.get("teardown", []):
             try:
                 await _run_one_step(host, step, ctx_vars=ctx_vars, default_timeout=30.0)
@@ -589,7 +593,26 @@ async def _execute_with_lifecycle(
                 )
 
     duration = time.monotonic() - t0
+    capture_active = bool(
+        getattr(session, "capture_enabled", False)
+        or getattr(session, "harvest_enabled", False)
+    )
     if primary_exc is None and not teardown_errors:
+        if capture_active:
+            from .capture import buffer_harvest_snapshot
+            try:
+                buffer_harvest_snapshot(
+                    session=session,
+                    host=host,
+                    kind=kind,
+                    symbol=symbol,
+                    scenario=scenario,
+                    scenario_id=scenario_id,
+                    case_name=case_name,
+                    summaries=summaries,
+                )
+            except Exception as cap_exc:  # noqa: BLE001 - never break a passing run
+                session.capture_errors.append(session.redact(f"snapshot error: {cap_exc}"))
         return ScenarioReport(
             scenario_id=scenario_id,
             host_name=host.name,
@@ -632,12 +655,35 @@ async def _execute_with_lifecycle(
             or None
         )
 
+    capture_path: str | None = None
+    if session.capture_enabled:
+        from .capture import write_diagnostic_bundle
+        try:
+            capture_path = write_diagnostic_bundle(
+                session=session,
+                host=host,
+                scenario_id=scenario_id,
+                tier=tier,
+                phase=phase,
+                error_type=error_type,
+                error_message=session.redact(error_message),
+                traceback_tail=session.redact(tb_tail),
+                scenario=scenario,
+                pass1=summaries["pass1"],
+                pass2=summaries["pass2"],
+                fact_result=summaries["fact_result"],
+                secondary_error=session.redact(secondary) if secondary else None,
+            )
+        except Exception as cap_exc:  # noqa: BLE001 - preserve primary failure report
+            session.capture_errors.append(session.redact(f"bundle error: {cap_exc}"))
+
     return ScenarioReport(
         scenario_id=scenario_id,
         host_name=host.name,
         family=host.family,
         tier=tier,
         status="failed",
+        capture_path=capture_path,
         phase=phase,
         started_at=started_at,
         duration_seconds=duration,
@@ -674,6 +720,11 @@ async def run_operation_scenario(
         op_func=op_func,
         label=sid,
         default_timeout=session.timeout_default or 60.0,
+    )
+
+    capture_active = bool(
+        getattr(session, "capture_enabled", False)
+        or getattr(session, "harvest_enabled", False)
     )
 
     async def _body(phase_box: list[str], ctx_vars: Mapping[str, str], summaries: dict[str, Any]):
@@ -720,14 +771,39 @@ async def run_operation_scenario(
                 f"expected exception {names} (phase={exp_exc.get('phase', 'any')}) was not raised"
             )
 
-        p1 = await run_op_once(
-            host,
-            op_func,
-            validated,
-            timeout=timeout,
-            ctx_vars=ctx_vars,
-            fact_cache_factory=fact_cache_factory,
-        )
+        pass1_cache_factory = fact_cache_factory
+        if capture_active and fact_cache_factory is FactCache:
+            from .capture import RecordingFactCache
+            pass1_cache_factory = RecordingFactCache
+        pass1_started_at = session.now_fn().astimezone(UTC).isoformat()
+        if capture_active:
+            from .capture import recording_window
+            if hasattr(host, "clear_records"):
+                host.clear_records()
+            with recording_window(host, True):
+                p1 = await run_op_once(
+                    host,
+                    op_func,
+                    validated,
+                    timeout=timeout,
+                    ctx_vars=ctx_vars,
+                    fact_cache_factory=pass1_cache_factory,
+                )
+            summaries["_capture_p1"] = (
+                p1,
+                p1.fact_cache,
+                list(getattr(host, "records", ())),
+                pass1_started_at,
+            )
+        else:
+            p1 = await run_op_once(
+                host,
+                op_func,
+                validated,
+                timeout=timeout,
+                ctx_vars=ctx_vars,
+                fact_cache_factory=pass1_cache_factory,
+            )
         p1_summary = p1.summary()
         summaries["pass1"] = p1_summary
         want_changed = expect.get("changed", True)
@@ -791,6 +867,8 @@ async def run_operation_scenario(
         scenario_id=sid,
         case_name=case_name,
         body=_body,
+        kind="operations",
+        symbol=op_func,
     )
 
 
@@ -814,9 +892,23 @@ async def run_fact_scenario(
 
     async def _body(phase_box: list[str], ctx_vars: Mapping[str, str], summaries: dict[str, Any]):
         phase_box[0] = "pass1"
-        actual = await run_fact_once(
-            host, fact_cls, validated, timeout=validated["timeout"], ctx_vars=ctx_vars
+        capture_active = bool(
+            getattr(session, "capture_enabled", False)
+            or getattr(session, "harvest_enabled", False)
         )
+        if capture_active:
+            from .capture import recording_window
+            if hasattr(host, "clear_records"):
+                host.clear_records()
+            with recording_window(host, True):
+                actual = await run_fact_once(
+                    host, fact_cls, validated, timeout=validated["timeout"], ctx_vars=ctx_vars
+                )
+            summaries["_capture_fact"] = list(getattr(host, "records", ()))
+        else:
+            actual = await run_fact_once(
+                host, fact_cls, validated, timeout=validated["timeout"], ctx_vars=ctx_vars
+            )
         norm_actual = util.json_roundtrip(actual)
         expect = validated["expect"]
         if "fact" in expect:
@@ -845,6 +937,8 @@ async def run_fact_scenario(
         scenario_id=sid,
         case_name=case_name,
         body=_body,
+        kind="facts",
+        symbol=fact_cls,
     )
 
 

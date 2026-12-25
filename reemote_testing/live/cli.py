@@ -16,6 +16,38 @@ from .seeds import format_seed_summary_lines, import_seeds
 from .session import LiveConfigError, LiveSession, load_inventory
 
 
+def _add_run_arguments(p: argparse.ArgumentParser, *, harvest: bool) -> None:
+    p.add_argument("-i", "--inventory", required=True, help="Path to JSON inventory")
+    p.add_argument("--data-root", default="tests/fixtures/live")
+    p.add_argument("--manifest", default=None)
+    p.add_argument("--family", action="append", choices=list(FAMILIES), default=None)
+    p.add_argument("--host", action="append", default=None, help="Host name or glob pattern")
+    p.add_argument("--tag", action="append", default=None)
+    p.add_argument("--module", action="append", default=None)
+    p.add_argument("--attr", action="append", default=None, help="Fact/op attribute filter (repeatable)")
+    p.add_argument("--kind", choices=("facts", "operations"), default=None)
+    p.add_argument("-k", dest="keyword", default=None, help="Substring filter on scenario id")
+    p.add_argument("--allow-system-wide", action="store_true")
+    p.add_argument("--preflight", action="store_true", help="Run preflight on selected hosts up front")
+    p.add_argument(
+        "--capture",
+        dest="capture_enabled",
+        action="store_true",
+        default=harvest,
+        help="Write redacted failure diagnostic bundles (default on for harvest)",
+    )
+    p.add_argument("--no-capture", dest="capture_enabled", action="store_false")
+    p.add_argument(
+        "--capture-dir",
+        default=None,
+        help="Spool root (default: .cache/live-captures/<utc-timestamp>)",
+    )
+    p.add_argument("--report-json", default=None)
+    p.add_argument("--junitxml", default=None)
+    p.add_argument("--timeout", type=float, default=None)
+    p.add_argument("--require-executed", action="store_true")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m reemote_testing.live",
@@ -36,24 +68,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     r = sub.add_parser("run", help="Run live scenarios against SSH hosts in an inventory")
-    r.add_argument("-i", "--inventory", required=True, help="Path to JSON inventory")
-    r.add_argument("--data-root", default="tests/fixtures/live")
-    r.add_argument("--manifest", default=None)
-    r.add_argument("--family", action="append", choices=list(FAMILIES), default=None)
-    r.add_argument("--host", action="append", default=None, help="Host name or glob pattern")
-    r.add_argument("--tag", action="append", default=None)
-    r.add_argument("--module", action="append", default=None)
-    r.add_argument("--kind", choices=("facts", "operations"), default=None)
-    r.add_argument("-k", dest="keyword", default=None, help="Substring filter on scenario id")
-    r.add_argument("--allow-system-wide", action="store_true")
-    r.add_argument("--preflight", action="store_true", help="Run preflight on selected hosts up front")
-    r.add_argument("--capture", dest="capture_enabled", action="store_true", default=False)
-    r.add_argument("--no-capture", dest="capture_enabled", action="store_false")
-    r.add_argument("--capture-dir", default=None)
-    r.add_argument("--report-json", default=None)
-    r.add_argument("--junitxml", default=None)
-    r.add_argument("--timeout", type=float, default=None)
-    r.add_argument("--require-executed", action="store_true")
+    _add_run_arguments(r, harvest=False)
+
+    h = sub.add_parser(
+        "harvest",
+        help="Run live scenarios and harvest differentially verified offline candidates",
+    )
+    _add_run_arguments(h, harvest=True)
 
     s = sub.add_parser(
         "seeds",
@@ -138,6 +159,7 @@ async def _run_async(args: argparse.Namespace, entries: list[dict[str, Any]], ca
         run_id=None,
         capture_dir=args.capture_dir,
         capture_enabled=args.capture_enabled,
+        harvest_enabled=args.subcommand == "harvest",
         families=args.family,
         host_filters=args.host,
         tags=args.tag,
@@ -163,6 +185,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         keyword=args.keyword,
         include_disabled=True,
     )
+    if args.attr:
+        selected_attrs = set(args.attr)
+        cases = [c for c in cases if c.key.rsplit(".", 1)[1] in selected_attrs]
     enabled_count = sum(1 for case in cases if case.status == "enabled")
 
     # Reject bad enabled scenario schemas and unarmed system-wide tier before touching hosts.
@@ -181,7 +206,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"{sorted(system_wide_ids)}. Pass --allow-system-wide or narrow --module/-k."
         )
 
+    from datetime import UTC, datetime
+
+    from .capture import guard_capture_root, process_pending_candidates
+
+    spool = None
+    if args.capture_enabled or args.subcommand == "harvest":
+        default_spool = Path(".cache/live-captures") / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        spool = guard_capture_root(args.capture_dir or default_spool)
+        args.capture_dir = str(spool)
+
     suite, session = asyncio.run(_run_async(args, entries, cases))
+    # Synchronous differential replay AFTER asyncio.run has closed its loop.
+    pending = getattr(session, "pending_candidates", None) or []
+    harvest_report = None
+    if spool is not None and (pending or args.subcommand == "harvest"):
+        harvest_report = process_pending_candidates(
+            pending, spool, secrets=getattr(session, "secrets", set())
+        )
     counters = session.summary_counters()
     report_dict = suite.to_dict(secrets_set=session.secrets)
     report_dict["counters"] = counters
@@ -195,6 +237,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     print(f"RUN_ID: {session.run_id}")
     print(f"Live counters: {json.dumps(counters, sort_keys=True)}")
+    if harvest_report is not None:
+        print(
+            f"Harvest spool: {harvest_report['capture_dir']} "
+            f"verified: {harvest_report['verified_count']} "
+            f"rejected: {harvest_report['rejected_count']} "
+            f"refused: {harvest_report['refused_count']}"
+        )
+    for report in suite.reports:
+        if report.capture_path:
+            print(f"Diagnostic bundle ({report.host_name}): {report.capture_path}")
 
     if not entries:
         print("0 hosts in inventory; 0 scenarios executed")
@@ -226,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.subcommand == "validate":
             return _cmd_validate(args)
-        if args.subcommand == "run":
+        if args.subcommand in ("run", "harvest"):
             return _cmd_run(args)
         if args.subcommand == "seeds":
             report = import_seeds(
