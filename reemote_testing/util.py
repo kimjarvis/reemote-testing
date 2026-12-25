@@ -238,11 +238,26 @@ def _to_jsonable(data: Any) -> Any:
     return data
 
 
+def json_roundtrip(data: Any) -> Any:
+    """Normalize a fact result to plain JSON values via JSON round-trip."""
+    return json.loads(json.dumps(_to_jsonable(data), default=json_default))
+
+
 def _fact_namespace(fact_cls) -> str:
     module = getattr(fact_cls, "__module__", "") or ""
     if module.startswith("reemote.modules."):
         return module.removeprefix("reemote.modules.").split(".")[0]
     return module.rsplit(".", 1)[-1] if module else ""
+
+
+def fact_name_for(fact_cls) -> str:
+    """Canonical '<namespace>.<ClassName>' key name for a fact class."""
+    return f"{_fact_namespace(fact_cls)}.{fact_cls.__name__}"
+
+
+def fact_composite_key(fact_name: str, kwargs_str: str) -> str:
+    """Composite fixture key used when a fact call carries arguments."""
+    return f"{fact_name} {kwargs_str}" if kwargs_str else fact_name
 
 
 def fact_kwargs_str(fact_cls, args=(), kwargs=None) -> str:
@@ -283,6 +298,16 @@ def normalize_shell_record(record: Any) -> dict[str, Any]:
         "stdout": str(stdout),
         "stderr": str(stderr),
     }
+
+
+def shell_result_namespace(record: Any) -> types.SimpleNamespace:
+    """Build a minimal shell result object from a seeded shell record."""
+    normalized = normalize_shell_record(record)
+    return types.SimpleNamespace(
+        exit_status=normalized["exit_status"],
+        stdout=normalized["stdout"],
+        stderr=normalized["stderr"],
+    )
 
 
 class FixtureHost(Host):
@@ -336,12 +361,7 @@ class FixtureHost(Host):
             raise UnseededShellError(
                 f"Unseeded shell command in fixture host: {shell}"
             )
-        record = self.shell_results[shell]
-        return types.SimpleNamespace(
-            exit_status=record.get("exit_status", 0),
-            stdout=record.get("stdout", ""),
-            stderr=record.get("stderr", ""),
-        )
+        return shell_result_namespace(self.shell_results[shell])
 
 
 def _is_arg_keyed_mapping(fact_cls, value) -> bool:
@@ -378,10 +398,13 @@ class FixtureFactCache(FactCache):
         if key in self._data:
             return self._data[key]
 
-        fact_name = f"{_fact_namespace(fact_cls)}.{fact_cls.__name__}"
+        fact_name = fact_name_for(fact_cls)
         kwargs_str = fact_kwargs_str(fact_cls, args, kwargs)
         if kwargs_str:
-            for composite_key in (f"{fact_name} {kwargs_str}", (fact_name, kwargs_str)):
+            for composite_key in (
+                fact_composite_key(fact_name, kwargs_str),
+                (fact_name, kwargs_str),
+            ):
                 if composite_key in self.fixture_facts:
                     value = self.fixture_facts[composite_key]
                     self._data[key] = value

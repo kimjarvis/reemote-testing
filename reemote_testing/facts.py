@@ -49,6 +49,16 @@ def _process_call_signature(fact_cls):
     return sig.replace(parameters=params)
 
 
+def _primary_command(fact_cls, arg: Any) -> str | None:
+    """Primary command for a fact class given its fixture 'arg' value."""
+    command_attr = getattr(fact_cls, "command", None)
+    if callable(command_attr):
+        return _make_command(command_attr, arg)
+    if isinstance(getattr(fact_cls, "COMMAND", None), str):
+        return fact_cls.COMMAND
+    return None
+
+
 def _output_stdout(output: Any) -> str:
     if isinstance(output, list):
         return "\n".join(str(item) for item in output)
@@ -96,12 +106,7 @@ def make_fact_tests(
             pos, kw = _split_args(test_data)
             _process_call_signature(fact_cls).bind_partial(*pos, **kw)
 
-            command_attr = getattr(fact_cls, "command", None)
-            computed_command = None
-            if callable(command_attr):
-                computed_command = _make_command(command_attr, test_data.get("arg", []))
-            elif isinstance(getattr(fact_cls, "COMMAND", None), str):
-                computed_command = fact_cls.COMMAND
+            computed_command = _primary_command(fact_cls, test_data.get("arg", []))
 
             if "command" in test_data:
                 if computed_command is not None:
@@ -135,9 +140,7 @@ def make_fact_tests(
                     f"Fact ran {host.ran_shells[0]!r} instead of {primary_command!r}"
                 )
 
-            data = json.loads(
-                json.dumps(util._to_jsonable(data), default=util.json_default)
-            )
+            data = util.json_roundtrip(data)
             try:
                 assert data == test_data["fact"]
             except AssertionError:
