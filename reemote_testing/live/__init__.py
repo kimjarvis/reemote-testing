@@ -29,6 +29,7 @@ from .schema import (
     validate_operation_scenario,
     validate_scenario,
 )
+from .seeds import classify_tier, import_seeds
 from .session import (
     LIVE_COUNTERS,
     LiveConfigError,
@@ -57,10 +58,12 @@ __all__ = [
     "SchemaError",
     "SuiteReport",
     "check_manifest",
+    "classify_tier",
     "collect_manifest_errors",
     "collect_secrets",
     "detect_os_family",
     "expand_vars",
+    "import_seeds",
     "load_inventory",
     "load_manifest",
     "load_scenario_cases",

@@ -12,6 +12,7 @@ from typing import Any
 
 from .manifest import load_manifest, load_scenario_cases, validate_tree
 from .schema import FAMILIES, SchemaError
+from .seeds import format_seed_summary_lines, import_seeds
 from .session import LiveConfigError, LiveSession, load_inventory
 
 
@@ -53,6 +54,35 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--junitxml", default=None)
     r.add_argument("--timeout", type=float, default=None)
     r.add_argument("--require-executed", action="store_true")
+
+    s = sub.add_parser(
+        "seeds",
+        help="Borrow offline fixture inputs into staged live seed skeletons (never into tests/)",
+    )
+    s.add_argument(
+        "--offline-dir",
+        default="tests/fixtures/modules",
+        help="Offline fixture data root (default: tests/fixtures/modules)",
+    )
+    s.add_argument(
+        "--manifest",
+        default=None,
+        help="Offline manifest JSON path (default: <offline-dir>/../manifest.json)",
+    )
+    s.add_argument("--module", action="append", default=None, help="Module filter (repeatable)")
+    s.add_argument("--attr", action="append", default=None, help="Attribute/op filter (repeatable)")
+    s.add_argument("--kind", choices=("facts", "operations"), default=None)
+    s.add_argument("--limit", type=int, default=None, help="Max cases per selected leaf directory")
+    s.add_argument(
+        "--include-disabled",
+        action="store_true",
+        help="Also borrow from disabled offline manifest entries (default: enabled and alias only)",
+    )
+    s.add_argument(
+        "--out",
+        default=".cache/live-seeds",
+        help="Staging directory outside tests/ (default: .cache/live-seeds)",
+    )
     return parser
 
 
@@ -198,6 +228,24 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_validate(args)
         if args.subcommand == "run":
             return _cmd_run(args)
+        if args.subcommand == "seeds":
+            report = import_seeds(
+                offline_dir=args.offline_dir,
+                manifest_path=args.manifest,
+                out=args.out,
+                modules=args.module,
+                attrs=args.attr,
+                kind=args.kind,
+                limit=args.limit,
+                include_disabled=args.include_disabled,
+            )
+            for line in format_seed_summary_lines(report):
+                print(line)
+            if report["errors"]:
+                for err in report["errors"]:
+                    print(f"SEED ERROR: {err}", file=sys.stderr)
+                return 1
+            return 0
     except (LiveConfigError, SchemaError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
